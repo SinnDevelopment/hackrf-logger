@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  launchd agent for hackrf-logger (macOS).
+
+  Install (per-user agent):
+    cp hackrf-logger /usr/local/bin/
+    mkdir -p ~/Library/Application\ Support/hackrf-logger
+    cp deploy/com.sinndev.hackrf-logger.plist ~/Library/LaunchAgents/
+    # edit the paths / flags below to taste, then:
+    launchctl load ~/Library/LaunchAgents/com.sinndev.hackrf-logger.plist
+    launchctl start com.sinndev.hackrf-logger
+
+  Logs go to the StandardOut/ErrorPath files below.
+-->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.sinndev.hackrf-logger</string>
+
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/local/bin/hackrf-logger</string>
+		<string>-f</string>
+		<string>5150:5895</string>
+		<string>-w</string>
+		<string>1000000</string>
+		<string>-lna</string>
+		<string>16</string>
+		<string>-vga</string>
+		<string>20</string>
+		<string>-addr</string>
+		<string>:8080</string>
+		<string>-db</string>
+		<string>/Users/Shared/hackrf-logger/hackrf.db</string>
+		<string>-log-interval</string>
+		<string>2s</string>
+	</array>
+
+	<key>WorkingDirectory</key>
+	<string>/Users/Shared/hackrf-logger</string>
+
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+
+	<key>StandardOutPath</key>
+	<string>/Users/Shared/hackrf-logger/stdout.log</string>
+	<key>StandardErrorPath</key>
+	<string>/Users/Shared/hackrf-logger/stderr.log</string>
+</dict>
+</plist>

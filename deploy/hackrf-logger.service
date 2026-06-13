@@ -1,0 +1,40 @@
+# systemd unit for hackrf-logger (Linux).
+#
+# Install:
+#   sudo cp hackrf-logger /usr/local/bin/
+#   sudo install -d -o $USER /var/lib/hackrf-logger
+#   sudo cp deploy/hackrf-logger.service /etc/systemd/system/
+#   # edit User= and the -f range below to taste, then:
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now hackrf-logger
+#
+# USB access: the user must be able to open the HackRF. Install the udev rules
+# shipped with hackrf (the libhackrf/hackrf package usually does this) and add
+# the user to the 'plugdev' group, or run as root.
+
+[Unit]
+Description=HackRF 5 GHz Wi-Fi spectrum logger
+After=network.target
+# Wait for the HackRF USB device if you bind it explicitly.
+
+[Service]
+Type=simple
+User=hackrf
+Group=plugdev
+WorkingDirectory=/var/lib/hackrf-logger
+ExecStart=/usr/local/bin/hackrf-logger \
+  -f 5150:5895 \
+  -w 1000000 \
+  -lna 16 -vga 20 \
+  -addr :8080 \
+  -db /var/lib/hackrf-logger/hackrf.db \
+  -log-interval 2s
+Restart=always
+RestartSec=3
+# Hardening (relax if it interferes with USB access).
+NoNewPrivileges=true
+ProtectSystem=full
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

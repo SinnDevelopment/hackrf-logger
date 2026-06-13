@@ -1,0 +1,277 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HackRF 5 GHz Spectrum Logger</title>
+<style>
+  :root { --bg:#0b0e14; --panel:#121722; --fg:#d6deeb; --muted:#7a869c; --accent:#5ccfe6; --peak:#ffd166; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg);
+         font:14px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  header { display:flex; flex-wrap:wrap; gap:8px 24px; align-items:baseline;
+           padding:10px 16px; background:var(--panel); border-bottom:1px solid #1e2636; }
+  header h1 { font-size:15px; margin:0; color:var(--accent); font-weight:600; }
+  header .kv { color:var(--muted); }
+  header .kv b { color:var(--fg); font-weight:600; }
+  #stale { color:#ffae57; display:none; }
+  main { padding:12px 16px; }
+  .panel { background:var(--panel); border:1px solid #1e2636; border-radius:8px;
+           padding:10px 12px; margin-bottom:14px; }
+  .panel h2 { font-size:12px; margin:0 0 8px; color:var(--muted); font-weight:600;
+              text-transform:uppercase; letter-spacing:.05em; }
+  canvas { width:100%; display:block; background:#0a0d13; border-radius:4px; }
+  .legend { display:flex; align-items:center; gap:8px; margin-top:6px; color:var(--muted); font-size:12px; }
+  .bar { height:10px; flex:1; border-radius:3px;
+         background:linear-gradient(90deg,#000004,#1b0c41,#4a0c6b,#781c6d,#a52c60,#cf4446,#ed6925,#fb9b06,#f7d13d,#fcffa4); }
+  .controls { display:flex; flex-wrap:wrap; gap:6px 18px; align-items:center;
+              padding:8px 16px; background:#0e131d; border-bottom:1px solid #1e2636; font-size:13px; }
+  .controls label { color:var(--fg); cursor:pointer; user-select:none; }
+  .controls input[type=checkbox] { accent-color:var(--accent); vertical-align:-1px; }
+  .controls .hint { color:var(--muted); }
+  .controls button { font:inherit; color:var(--fg); background:#1a2232; border:1px solid #2a3550;
+                     border-radius:5px; padding:2px 10px; cursor:pointer; }
+  .controls button:hover { background:#222d44; }
+  .swatch-peak { color:var(--peak); }
+  .hint { color:var(--muted); }
+</style>
+</head>
+<body>
+<header>
+  <h1>HackRF 5&nbsp;GHz Spectrum</h1>
+  <span class="kv">serial <b id="serial">—</b></span>
+  <span class="kv">fw <b id="fw">—</b></span>
+  <span class="kv">range <b id="range">—</b></span>
+  <span class="kv">res <b id="res">—</b></span>
+  <span class="kv">bins <b id="bins">—</b></span>
+  <span class="kv">gain <b id="gain">—</b></span>
+  <span class="kv">sweeps/s <b id="rate">—</b></span>
+  <span class="kv">frames <b id="frames">—</b></span>
+  <span class="kv">dropped <b id="dropped">—</b></span>
+  <span id="stale">● signal stalled</span>
+</header>
+<div class="controls">
+  <label><input type="checkbox" id="cbBaseline" checked> Subtract baseline <span class="hint">(removes static spurs)</span></label>
+  <label><input type="checkbox" id="cbPeak" checked> Peak-hold <span class="swatch-peak">▬</span></label>
+  <label><input type="checkbox" id="cbAvg"> Averaging <span class="hint">(smooth)</span></label>
+  <button id="btnReset">Reset baseline / peak</button>
+  <span class="hint" id="modeNote"></span>
+</div>
+<main>
+  <div class="panel">
+    <h2>Live spectrum</h2>
+    <canvas id="spectrum" height="260"></canvas>
+  </div>
+  <div class="panel">
+    <h2>Waterfall <span id="wfrange" class="kv"></span></h2>
+    <canvas id="waterfall" height="420"></canvas>
+    <div class="legend"><span id="legmin">—</span><div class="bar"></div><span id="legmax">—</span></div>
+  </div>
+</main>
+<script>
+"use strict";
+
+// Inferno colormap control points (R,G,B), low->high power.
+const CMAP = [
+  [0,0,4],[27,12,65],[74,12,107],[120,28,109],[165,44,96],
+  [207,68,70],[237,105,37],[251,155,6],[247,209,61],[252,255,164]
+];
+function colorFor(t) {
+  t = Math.max(0, Math.min(1, t));
+  const x = t * (CMAP.length - 1);
+  const i = Math.floor(x), f = x - i;
+  const a = CMAP[i], b = CMAP[Math.min(i + 1, CMAP.length - 1)];
+  return [a[0]+(b[0]-a[0])*f, a[1]+(b[1]-a[1])*f, a[2]+(b[2]-a[2])*f];
+}
+
+// U-NII 5 GHz Wi-Fi channel numbers; center MHz = 5000 + 5*ch.
+const WIFI_CHANNELS = [36,40,44,48,52,56,60,64,100,104,108,112,116,120,124,128,132,136,140,144,149,153,157,161,165];
+
+const spectrum = document.getElementById('spectrum');
+const sctx = spectrum.getContext('2d');
+const waterfall = document.getElementById('waterfall');
+const wctx = waterfall.getContext('2d');
+const rowCanvas = document.createElement('canvas');
+rowCanvas.height = 1;
+const rctx = rowCanvas.getContext('2d');
+
+const cbBaseline = document.getElementById('cbBaseline');
+const cbPeak = document.getElementById('cbPeak');
+const cbAvg = document.getElementById('cbAvg');
+
+// Processing tunables (per-frame, ~tens of frames/sec).
+const BASELINE_LEAK = 0.02;  // dB/frame the baseline drifts up toward signal
+const PEAK_DECAY    = 0.04;  // dB/frame the peak-hold envelope falls
+const AVG_ALPHA     = 0.30;  // exponential moving average weight when smoothing
+
+let freqs = null;            // bin center frequencies (Hz)
+let baseline = null;         // per-bin quiet-floor estimate (raw dB)
+let peak = null;             // per-bin peak-hold of the displayed value
+let avg = null;              // per-bin EMA of the displayed value
+let lastDisplay = null;      // most recent displayed spectrum
+let serverMin = -100, serverMax = -20;
+let normMax = 20;            // tracked ceiling for baseline-subtracted view
+let lastSeq = 0, lastDataTime = Date.now();
+
+function fitCanvas(c) {
+  const w = Math.max(320, Math.floor(c.clientWidth));
+  if (c.width !== w) c.width = w;
+  return w;
+}
+function fmtMHz(hz) { return (hz / 1e6).toFixed(0); }
+
+function resetProcessing() {
+  baseline = peak = avg = lastDisplay = null;
+}
+document.getElementById('btnReset').onclick = resetProcessing;
+[cbBaseline, cbPeak, cbAvg].forEach(cb => cb.onchange = () => { peak = avg = null; });
+
+// Returns the scale [lo,hi] used for both the spectrum Y axis and waterfall color.
+function scale() {
+  return cbBaseline.checked ? [0, Math.max(normMax, 8)] : [serverMin, serverMax];
+}
+
+// Process one raw sweep into the displayed array, updating baseline/peak/avg.
+function processFrame(raw) {
+  const n = raw.length;
+  if (!baseline || baseline.length !== n) baseline = Float64Array.from(raw);
+  if (!peak || peak.length !== n) peak = new Float64Array(n);
+  if (!avg || avg.length !== n) avg = Float64Array.from(raw);
+  const disp = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    // Baseline = slow per-bin minimum (noise floor + constant spurs).
+    if (raw[i] < baseline[i]) baseline[i] = raw[i];
+    else baseline[i] += BASELINE_LEAK;
+
+    let v = cbBaseline.checked ? Math.max(0, raw[i] - baseline[i]) : raw[i];
+
+    if (cbAvg.checked) { avg[i] += AVG_ALPHA * (v - avg[i]); v = avg[i]; }
+    else avg[i] = v;
+
+    if (cbPeak.checked) { peak[i] = Math.max(v, peak[i] - PEAK_DECAY); }
+    else peak[i] = v;
+
+    disp[i] = v;
+  }
+  // Track a ceiling for the baseline-subtracted color scale.
+  let fmax = 0;
+  for (let i = 0; i < n; i++) if (peak[i] > fmax) fmax = peak[i];
+  normMax += 0.05 * (Math.max(fmax, 8) - normMax);
+  lastDisplay = disp;
+  return disp;
+}
+
+function drawSpectrum() {
+  const W = fitCanvas(spectrum), H = spectrum.height;
+  sctx.clearRect(0, 0, W, H);
+  if (!freqs || !lastDisplay) return;
+  const f0 = freqs[0], f1 = freqs[freqs.length - 1], span = (f1 - f0) || 1;
+  const pad = 30, top = 8, bot = H - 16, plotH = bot - top;
+  const [lo, hi] = scale(), range = (hi - lo) || 1;
+  const xOf = hz => pad + ((hz - f0) / span) * (W - pad - 6);
+  const yOf = db => top + (1 - (db - lo) / range) * plotH;
+
+  sctx.strokeStyle = '#1b2230'; sctx.fillStyle = '#5b6679'; sctx.lineWidth = 1;
+  sctx.font = '10px monospace';
+  const stepDb = (hi - lo) > 40 ? 10 : 5;
+  for (let db = Math.ceil(lo/stepDb)*stepDb; db <= hi; db += stepDb) {
+    const y = yOf(db);
+    sctx.beginPath(); sctx.moveTo(pad, y); sctx.lineTo(W-6, y); sctx.stroke();
+    sctx.fillText(db.toFixed(0), 2, y + 3);
+  }
+  sctx.strokeStyle = '#243042'; sctx.fillStyle = '#46506a';
+  for (const ch of WIFI_CHANNELS) {
+    const hz = (5000 + 5 * ch) * 1e6;
+    if (hz < f0 || hz > f1) continue;
+    const x = xOf(hz);
+    sctx.beginPath(); sctx.moveTo(x, top); sctx.lineTo(x, bot); sctx.stroke();
+    sctx.fillText(ch, x - 6, H - 4);
+  }
+  // peak-hold envelope (behind, brighter)
+  if (cbPeak.checked && peak) {
+    sctx.strokeStyle = '#ffd166'; sctx.lineWidth = 1; sctx.beginPath();
+    for (let i = 0; i < freqs.length; i++) {
+      const x = xOf(freqs[i]), y = yOf(peak[i]);
+      i === 0 ? sctx.moveTo(x, y) : sctx.lineTo(x, y);
+    }
+    sctx.stroke();
+  }
+  // live trace
+  sctx.strokeStyle = '#5ccfe6'; sctx.lineWidth = 1.25; sctx.beginPath();
+  for (let i = 0; i < freqs.length; i++) {
+    const x = xOf(freqs[i]), y = yOf(lastDisplay[i]);
+    i === 0 ? sctx.moveTo(x, y) : sctx.lineTo(x, y);
+  }
+  sctx.stroke();
+}
+
+function pushWaterfallRow(values) {
+  const W = fitCanvas(waterfall), H = waterfall.height;
+  const n = values.length;
+  if (rowCanvas.width !== n) rowCanvas.width = n;
+  const img = rctx.createImageData(n, 1);
+  const [lo, hi] = scale(), range = (hi - lo) || 1;
+  for (let i = 0; i < n; i++) {
+    const [r, g, b] = colorFor((values[i] - lo) / range);
+    img.data[i*4] = r; img.data[i*4+1] = g; img.data[i*4+2] = b; img.data[i*4+3] = 255;
+  }
+  rctx.putImageData(img, 0, 0);
+  wctx.drawImage(waterfall, 0, 0, W, H - 1, 0, 1, W, H - 1);
+  wctx.imageSmoothingEnabled = false;
+  wctx.drawImage(rowCanvas, 0, 0, n, 1, 0, 0, W, 1);
+}
+
+function updateLegend() {
+  const [lo, hi] = scale();
+  document.getElementById('legmin').textContent = lo.toFixed(0) + ' dB';
+  document.getElementById('legmax').textContent = hi.toFixed(0) + ' dB';
+  document.getElementById('modeNote').textContent = cbBaseline.checked
+    ? 'showing dB above noise floor — wide humps = traffic, flat = removed spurs'
+    : 'showing raw dB';
+}
+
+async function pollWaterfall() {
+  try {
+    const snap = await (await fetch('/api/v1/waterfall?since=' + lastSeq)).json();
+    if (snap.freqs && snap.freqs.length) {
+      freqs = snap.freqs;
+      serverMin = snap.minDb; serverMax = snap.maxDb;
+      document.getElementById('wfrange').textContent =
+        '(' + fmtMHz(freqs[0]) + '–' + fmtMHz(freqs[freqs.length-1]) + ' MHz)';
+    }
+    if (snap.frames && snap.frames.length) {
+      for (const fr of snap.frames) pushWaterfallRow(processFrame(fr.powers));
+      lastSeq = snap.seq;
+      lastDataTime = Date.now();
+      drawSpectrum();
+      updateLegend();
+    }
+  } catch (e) { /* transient; retry next tick */ }
+  document.getElementById('stale').style.display =
+    (Date.now() - lastDataTime > 4000) ? 'inline' : 'none';
+}
+
+async function pollStatus() {
+  try {
+    const s = await (await fetch('/api/v1/status')).json();
+    const set = (id, v) => document.getElementById(id).textContent = v;
+    set('serial', s.serial || '—');
+    set('fw', s.firmware || '—');
+    set('range', fmtMHz(s.freqMinHz) + '–' + fmtMHz(s.freqMaxHz) + ' MHz');
+    set('res', (s.binWidthHz/1e3).toFixed(1) + ' kHz');
+    set('bins', s.numBins);
+    set('gain', 'LNA ' + s.lna + ' / VGA ' + s.vga + (s.amp ? ' / AMP' : ''));
+    set('rate', s.sweepsPerSec.toFixed(1));
+    set('frames', s.frames);
+    set('dropped', s.dropped);
+  } catch (e) { /* ignore */ }
+}
+
+window.addEventListener('resize', drawSpectrum);
+updateLegend();
+pollStatus(); pollWaterfall();
+setInterval(pollWaterfall, 500);
+setInterval(pollStatus, 2000);
+</script>
+</body>
+</html>

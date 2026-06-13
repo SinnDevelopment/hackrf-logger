@@ -1,0 +1,19 @@
+# Build artifacts
+/hackrf-logger
+/dist/
+*.exe
+
+# Runtime data (captured sweeps)
+/data/
+*.db
+*.db-shm
+*.db-wal
+
+# Go
+*.test
+*.out
+/coverage.out
+
+# Editor / OS
+.DS_Store
+.idea/
